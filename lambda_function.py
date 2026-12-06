@@ -1,6 +1,6 @@
 import os
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 import boto3
@@ -26,6 +26,8 @@ SENDER_EMAIL = os.environ.get('SENDER_EMAIL')
 RECIPIENT_EMAIL = os.environ.get('RECIPIENT_EMAIL')
 RECIPIENT_EMAILS = os.environ.get('RECIPIENT_EMAILS')
 DYNAMODB_TABLE = os.environ.get('DYNAMO_TABLE', 'CCFProcessedAudio')
+# How many days back a run looks for new sermons (0 = same day only, the old behaviour)
+LOOKBACK_DAYS = int(os.environ.get('LOOKBACK_DAYS', '3'))
 
 # --- MOCKING AWS (The "Local" Magic) ---
 if LOCAL_TEST_MODE:
@@ -131,11 +133,17 @@ def get_recipient_emails():
 
 
 def is_sermon_for_date(episode, target_date, timezone=ZoneInfo("America/New_York")):
+    """True if the episode was published on target_date or in the LOOKBACK_DAYS before it.
+
+    A window instead of "same day only": the second Sunday sermon is often uploaded after the
+    21:00 run (21:14, 21:33, 22:00) or even on Tuesday, and a Monday run used to look for
+    Monday uploads only, so it never caught them. Already-sent episodes are skipped by DynamoDB.
+    """
     published_at = episode['published_at']
     if not published_at:
         return False
     local_date = published_at.astimezone(timezone).date()
-    return local_date == target_date
+    return target_date - timedelta(days=LOOKBACK_DAYS) <= local_date <= target_date
 
 
 def get_temp_dir():
@@ -321,8 +329,12 @@ def lambda_handler(event, context):
         table.put_item(Item={
             'episode_id': episode['id'],
             'title': episode['title'],
-            'sermon_date': target_date.isoformat(),
-            'processed_at': datetime.utcnow().isoformat()
+            'sermon_date': episode['published_at'].astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+            'processed_at': datetime.utcnow().isoformat(),
+            # Read by the home PC (local/sermon_audio.py), which turns it into a podcast episode
+            'summary_html': summary_html,
+            'link': episode['link'] or '',
+            'published_at': episode['published_at'].isoformat()
         })
 
         processed_count += 1
