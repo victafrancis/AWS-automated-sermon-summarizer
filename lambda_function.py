@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
@@ -28,6 +29,8 @@ RECIPIENT_EMAILS = os.environ.get('RECIPIENT_EMAILS')
 DYNAMODB_TABLE = os.environ.get('DYNAMO_TABLE', 'CCFProcessedAudio')
 # How many days back a run looks for new sermons (0 = same day only, the old behaviour)
 LOOKBACK_DAYS = int(os.environ.get('LOOKBACK_DAYS', '3'))
+# Seconds to wait between Gemini retries when it is overloaded (fits the 600 s Lambda timeout, 2 sermons)
+GEMINI_RETRY_WAITS = [20, 40, 80]
 
 # --- MOCKING AWS (The "Local" Magic) ---
 if LOCAL_TEST_MODE:
@@ -199,16 +202,23 @@ def summarize_with_gemini_audio(audio_path, episode_title, mime_type="audio/mpeg
         )
     )
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    # Gemini often answers "503 UNAVAILABLE / high demand" on Sunday mornings (Sep-Nov 2026 logs):
+    # retry a few times, waiting longer each time, before giving up until the next scheduled run.
     try:
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=[prompt, uploaded]
-        )
-        return response.text
-    except Exception as e:
-        print(f"AI Connection Failed: {e}")
-        return None
+        for attempt, wait in enumerate(GEMINI_RETRY_WAITS + [None], start=1):
+            try:
+                response = client.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=[prompt, uploaded]
+                )
+                return response.text
+            except Exception as e:
+                print(f"AI Connection Failed (attempt {attempt}): {e}")
+                busy = any(s in str(e) for s in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "overloaded"))
+                if wait is None or not busy:
+                    return None
+                print(f"Gemini is busy; retrying in {wait} s")
+                time.sleep(wait)
     finally:
         try:
             client.files.delete(name=uploaded.name)
@@ -243,6 +253,16 @@ def lambda_handler(event, context):
     if not target_date:
         return {"statusCode": 500, "body": "Invalid FORCE_DATE."}
 
+    # Manual-run options (the schedule sends none), e.g. to make the audio for sermons sent before
+    # summaries were saved, without emailing again:
+    #   {"date": "2026-12-06", "redo": true, "skip_email": true}
+    # redo only re-does sent sermons whose record has no summary_html yet.
+    opts = event if isinstance(event, dict) else {}
+    if opts.get('date'):
+        target_date = datetime.strptime(opts['date'], "%Y-%m-%d").date()
+    redo = bool(opts.get('redo'))
+    skip_email = bool(opts.get('skip_email'))
+
     # 1. Get recent podcast episodes
     episodes = get_recent_episodes()
     if not episodes:
@@ -266,7 +286,8 @@ def lambda_handler(event, context):
 
         # 3. Check Database
         # Note: in LOCAL_TEST_MODE, table.get_item uses in-memory items
-        if 'Item' in table.get_item(Key={'episode_id': episode['id']}):
+        existing = table.get_item(Key={'episode_id': episode['id']}).get('Item')
+        if existing and not (redo and not existing.get('summary_html')):
             print(f"Episode already processed: {episode['title']}")
             continue
 
@@ -309,28 +330,31 @@ def lambda_handler(event, context):
             "</tr>"
             "</table>"
         )
-        print(f"Sending email via SES to: {recipients} | From: {SENDER_EMAIL}")
-        try:
-            response = ses.send_email(
-                Source=SENDER_EMAIL,
-                Destination={'ToAddresses': recipients},
-                Message={
-                    'Subject': {'Data': f"CCF Sunday Sermon Summary: {episode['title']}"},
-                    'Body': {'Html': {'Data': email_body}}
-                }
-            )
-            message_id = response.get('MessageId') if isinstance(response, dict) else None
-            print(f"SES send_email succeeded. MessageId: {message_id}")
-        except Exception as e:
-            print(f"SES send_email failed: {e}")
-            raise
+        if skip_email:
+            print("skip_email: summary saved for the audio only, no email sent")
+        else:
+            print(f"Sending email via SES to: {recipients} | From: {SENDER_EMAIL}")
+            try:
+                response = ses.send_email(
+                    Source=SENDER_EMAIL,
+                    Destination={'ToAddresses': recipients},
+                    Message={
+                        'Subject': {'Data': f"CCF Sunday Sermon Summary: {episode['title']}"},
+                        'Body': {'Html': {'Data': email_body}}
+                    }
+                )
+                message_id = response.get('MessageId') if isinstance(response, dict) else None
+                print(f"SES send_email succeeded. MessageId: {message_id}")
+            except Exception as e:
+                print(f"SES send_email failed: {e}")
+                raise
 
         # 7. Save to DB
         table.put_item(Item={
             'episode_id': episode['id'],
             'title': episode['title'],
             'sermon_date': episode['published_at'].astimezone(ZoneInfo("America/New_York")).date().isoformat(),
-            'processed_at': datetime.utcnow().isoformat(),
+            'processed_at': (existing or {}).get('processed_at') or datetime.utcnow().isoformat(),
             # Read by the home PC (local/sermon_audio.py), which turns it into a podcast episode
             'summary_html': summary_html,
             'link': episode['link'] or '',
