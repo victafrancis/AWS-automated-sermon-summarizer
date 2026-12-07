@@ -161,8 +161,13 @@ def speak(blocks: list[tuple[str, str]], voice: str, mp3_path: Path) -> float:
 # ---------- DynamoDB (through the AWS CLI, read-only profile) ----------
 
 def fetch_summaries() -> list[dict]:
-    cmd = ["aws", "dynamodb", "scan", "--table-name", TABLE, "--profile", AWS_PROFILE, "--output", "json"]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120, shell=(os.name == "nt"))
+    aws = r"C:\Program Files\Amazon\AWSCLIV2\aws.exe"
+    aws = aws if os.path.exists(aws) else "aws"
+    cmd = [aws, "dynamodb", "scan", "--table-name", TABLE, "--profile", AWS_PROFILE, "--output", "json"]
+    # The summaries contain emoji: without UTF-8 the AWS CLI crashes on Windows ('charmap' codec)
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=120,
+                         shell=(os.name == "nt"), env=env)
     if res.returncode != 0:
         raise RuntimeError(f"AWS CLI failed: {res.stderr.strip()[:300]}")
     items = []
