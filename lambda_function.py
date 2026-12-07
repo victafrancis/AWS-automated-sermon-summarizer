@@ -176,7 +176,7 @@ def get_genai_client():
     return genai.Client(api_key=GEMINI_API_KEY)
 
 
-def summarize_with_gemini_audio(audio_path, episode_title, mime_type="audio/mpeg"):
+def summarize_with_gemini_audio(audio_path, episode_title, mime_type="audio/mpeg", prompt_file="prompt.txt"):
     """Uploads the audio to Gemini and requests a summary."""
     if not GEMINI_API_KEY:
         print("Error: GEMINI_API_KEY is missing in .env")
@@ -192,7 +192,7 @@ def summarize_with_gemini_audio(audio_path, episode_title, mime_type="audio/mpeg
         print(f"Gemini upload failed: {e}")
         return None
 
-    with open('prompt.txt', 'r', encoding='utf-8') as f:
+    with open(prompt_file, 'r', encoding='utf-8') as f:
         prompt_template = f.read()
     prompt = prompt_template.format(
         title=episode_title,
@@ -262,6 +262,12 @@ def lambda_handler(event, context):
         target_date = datetime.strptime(opts['date'], "%Y-%m-%d").date()
     redo = bool(opts.get('redo'))
     skip_email = bool(opts.get('skip_email'))
+    # Preview (for comparing instructions): {"date": ..., "preview": true, "title_contains": "Bong",
+    # "prompt_file": "prompt_v2.txt"} returns the summaries; no email, nothing saved.
+    preview = bool(opts.get('preview'))
+    prompt_file = os.path.basename(opts.get('prompt_file') or 'prompt.txt')
+    title_contains = (opts.get('title_contains') or '').lower()
+    previews = []
 
     # 1. Get recent podcast episodes
     episodes = get_recent_episodes()
@@ -286,8 +292,10 @@ def lambda_handler(event, context):
 
         # 3. Check Database
         # Note: in LOCAL_TEST_MODE, table.get_item uses in-memory items
+        if title_contains and title_contains not in episode['title'].lower():
+            continue
         existing = table.get_item(Key={'episode_id': episode['id']}).get('Item')
-        if existing and not (redo and not existing.get('summary_html')):
+        if existing and not preview and not (redo and not existing.get('summary_html')):
             print(f"Episode already processed: {episode['title']}")
             continue
 
@@ -307,12 +315,16 @@ def lambda_handler(event, context):
 
         # 5. Summarize
         print("Summarizing (this may take 10-20 seconds)...")
-        summary_html = summarize_with_gemini_audio(audio_path, episode['title'])
+        summary_html = summarize_with_gemini_audio(audio_path, episode['title'], prompt_file=prompt_file)
         if not summary_html:
             print("AI generation failed.")
             continue
 
         summary_html = clean_html_output(summary_html)
+        if preview:
+            previews.append({'title': episode['title'], 'prompt_file': prompt_file, 'summary_html': summary_html})
+            processed_count += 1
+            continue
 
         # 6. Send Email
         email_body = (
@@ -363,6 +375,8 @@ def lambda_handler(event, context):
 
         processed_count += 1
 
+    if preview:
+        return {"statusCode": 200, "body": "preview", "previews": previews}
     return {"statusCode": 200, "body": f"Processed {processed_count} sermon(s)."}
 
 # --- LOCAL RUNNER ---
