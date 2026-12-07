@@ -203,7 +203,10 @@ def write_feed(eps: list[dict]) -> None:
     base = feed_base()
     esc = lambda s: html.escape(s or "", quote=True)  # noqa: E731
     items = []
-    for ep in sorted(eps, key=lambda e: e["published_at"], reverse=True):
+    # extras.json: hand-added episodes (e.g. summary comparisons), same fields; not counted for the voice rotation
+    extras_file = OUT_DIR / "extras.json"
+    extras = json.loads(extras_file.read_text(encoding="utf-8")) if extras_file.exists() else []
+    for ep in sorted(eps + extras, key=lambda e: e["published_at"], reverse=True):
         dur = int(ep["seconds"])
         items.append(f"""  <item>
    <title>{esc(ep['title'])}</title>
