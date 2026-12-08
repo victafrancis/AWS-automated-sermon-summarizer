@@ -170,6 +170,15 @@ aws lambda update-function-code \
   --zip-file fileb://deployment.zip
 ```
 
+## Audio version (home PC podcast)
+Each summary is also saved in the DynamoDB record (`summary_html`). A home PC reads new ones, turns them into
+MP3s with a local text-to-speech model (Kokoro) and publishes a private podcast feed for the car. See
+[`local/README-local.md`](local/README-local.md).
+
+## Catching late uploads
+Each run looks back `LOOKBACK_DAYS` days (default 3) instead of only the trigger date, so a Monday or Tuesday
+run still picks up a sermon uploaded late on Sunday (or on Tuesday). DynamoDB still prevents repeats.
+
 ## Scheduling
 This Lambda is intended to be triggered on a schedule using **Amazon EventBridge**. It is currently scheduled to run on Sundays (10am, 3pm, 9pm) and Mondays (10am, 3pm) to account for delayed uploads.
 
