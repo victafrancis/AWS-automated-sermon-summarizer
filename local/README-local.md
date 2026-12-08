@@ -16,11 +16,32 @@ Home PC: sermon_audio.py (Task Scheduler "Sermon audio")
 Phone: AntennaPod subscribed to that feed, Android Auto in the car
 ```
 
+## Opus summaries for the podcast (when possible)
+
+The email always uses Gemini's summary. For the podcast the PC makes its own Opus summary when it can:
+sermon MP3 (from the CCF feed) -> transcript with faster-Whisper `medium` on the GPU (`transcribe.py`, ~10 min for an
+hour) -> Opus through the owner's Claude subscription (`summarize_claude.py`, `claude.exe -p`, ~1 min) -> Kokoro.
+Instructions: `prompt_v3.txt` (real-life stories and testimonies in full, other illustrations a line or two; the
+owner's pick on 2026-12-07 after comparing four versions; about 10 minutes of audio).
+
+It falls back to Gemini's summary (from DynamoDB) when: `D:\Sermons\settings.json` says `"summarizer": "gemini"`,
+claude.exe is missing, Aggie's `claude-hold.json` (usage break) exists, the GPU has under 2.5 GB free, or any step
+fails (see `log.txt`). Each episode's description says "Summary by Opus" or "Summary by Gemini"; Opus episodes get
+their own file name and feed guid (`#opus`). Work files: `D:\Sermons\work\<date>-<title>\` (transcript.txt,
+summary-opus.html; the MP3 is deleted after).
+
+`settings.json` (created with defaults on the first run):
+```json
+{"summarizer": "opus-when-possible", "claude_model": "opus", "prompt_file": "prompt_v3.txt"}
+```
+
 ## Pieces
 
 | File / thing | What it does |
 | --- | --- |
 | `sermon_audio.py` | One run: read DynamoDB, speak new summaries, rewrite the feed. `--test-html f --voice am_michael` makes a test MP3 in `D:\Sermons\test`; `--feed-only` rebuilds feed.xml |
+| `transcribe.py`, `summarize_claude.py` | The Opus path: speech to text on the GPU (falls back to CPU, 20x slower), then Claude |
+| `D:\Sermons\extras.json` | Hand-added episodes (the 2026-12-06 four-version comparison); not in the voice rotation |
 | `serve_feed.py` | Serves only `feed.xml`, `cover.png` and `audio/*.mp3` (log and episodes.json stay private) |
 | `D:\Sermons\episodes.json` | Episodes already made (the voice alternation counts these) |
 | `D:\Sermons\log.txt` | Every run's result |

@@ -210,9 +210,9 @@ def write_feed(eps: list[dict]) -> None:
         dur = int(ep["seconds"])
         items.append(f"""  <item>
    <title>{esc(ep['title'])}</title>
-   <guid isPermaLink="false">{esc(ep['id'])}</guid>
+   <guid isPermaLink="false">{esc(ep['id'] + ('#opus' if ep.get('by') == 'Opus' else ''))}</guid>
    <pubDate>{format_datetime(datetime.fromisoformat(ep['published_at']))}</pubDate>
-   <description>{esc(f"Summary read by {VOICE_NAMES.get(ep['voice'], ep['voice'])}. Full sermon: {ep.get('link', '')}")}</description>
+   <description>{esc(f"Summary by {ep.get('by', 'Gemini')}, read by {VOICE_NAMES.get(ep['voice'], ep['voice'])}. Full sermon: {ep.get('link', '')}")}</description>
    <link>{esc(ep.get('link', ''))}</link>
    <enclosure url="{esc(base + '/audio/' + ep['file'])}" length="{ep['bytes']}" type="audio/mpeg"/>
    <itunes:duration>{dur // 3600:02d}:{dur % 3600 // 60:02d}:{dur % 60:02d}</itunes:duration>
@@ -245,6 +245,104 @@ def date_words(iso: str) -> str:
     return f"{d:%B} {d.day}, {d.year}"
 
 
+# ---------- Opus summary for the podcast (when possible) ----------
+# The email stays Gemini's. For the podcast, when settings say so and resources allow, the PC makes its own summary:
+# sermon MP3 -> transcript (faster-Whisper on the GPU, ~10 min) -> Opus via claude.exe -p (owner's subscription)
+# -> Kokoro. Any failure falls back to the Gemini summary from DynamoDB, so an episode always appears.
+
+SETTINGS = OUT_DIR / "settings.json"
+DEFAULT_SETTINGS = {
+    "summarizer": "opus-when-possible",  # or "gemini" (podcast reads the email's Gemini summary)
+    "claude_model": "opus",
+    "prompt_file": "prompt_v3.txt",      # owner's pick 12-07: real-life stories in full, ~10 min
+}
+RSS_URL = os.environ.get("PODCAST_RSS_URL", "https://anchor.fm/s/15ae74cc/podcast/rss")
+LOCAL = Path(__file__).resolve().parent
+CLAUDE_EXE = Path(os.environ.get("CLAUDE_EXE", Path.home() / ".local" / "bin" / "claude.exe"))
+# Aggie's watcher pauses Claude use during a subscription break with this file; respect it here too
+CLAUDE_HOLD = Path(__file__).resolve().parents[2] / "aggie" / "data" / "control" / "claude-hold.json"
+
+
+def load_settings() -> dict:
+    s = dict(DEFAULT_SETTINGS)
+    if SETTINGS.exists():
+        try:
+            s.update(json.loads(SETTINGS.read_text(encoding="utf-8")))
+        except Exception as e:
+            log(f"settings.json unreadable ({e}); using defaults")
+    else:
+        SETTINGS.write_text(json.dumps(s, indent=1), encoding="utf-8")
+    return s
+
+
+def opus_unavailable(settings: dict) -> str | None:
+    """Why Opus can't be used right now, or None when it can."""
+    if settings.get("summarizer") != "opus-when-possible":
+        return "settings say gemini"
+    if not CLAUDE_EXE.exists():
+        return "claude.exe not found"
+    if CLAUDE_HOLD.exists():
+        return "Claude usage is on a break (claude-hold.json)"
+    free = gpu_free_mb()
+    if free is not None and free < MIN_FREE_GPU_MB:
+        return f"GPU busy ({free} MB free)"
+    return None
+
+
+def audio_urls() -> dict:
+    """episode guid -> MP3 URL, from the podcast feed (DynamoDB doesn't keep the audio address)."""
+    import urllib.request
+    import xml.etree.ElementTree as ET
+    with urllib.request.urlopen(RSS_URL, timeout=60) as r:
+        root = ET.fromstring(r.read())
+    urls = {}
+    for it in root.findall("./channel/item"):
+        enc = it.find("enclosure")
+        gid = it.findtext("guid") or it.findtext("link")
+        if enc is not None and gid:
+            urls[gid] = enc.get("url")
+    return urls
+
+
+def opus_summary(item: dict, settings: dict, urls: dict) -> str | None:
+    """Transcribe the sermon and have Claude summarize it; None on any failure (caller uses Gemini's)."""
+    url = urls.get(item["episode_id"])
+    if not url:
+        log("Opus: sermon audio not found in the feed; using Gemini's summary")
+        return None
+    work = OUT_DIR / "work" / f"{(item.get('published_at') or item['sermon_date'])[:10]}-{slug(item['title'])}"
+    work.mkdir(parents=True, exist_ok=True)
+    mp3, text, out = work / "sermon.mp3", work / "transcript.txt", work / "summary-opus.html"
+    try:
+        if not out.exists():
+            if not text.exists():
+                if not mp3.exists():
+                    import urllib.request
+                    tmp = mp3.with_suffix(".part")
+                    urllib.request.urlretrieve(url, tmp)
+                    tmp.replace(mp3)
+                t0 = time.time()
+                r = subprocess.run([sys.executable, str(LOCAL / "transcribe.py"), str(mp3), str(text), "medium"],
+                                   capture_output=True, text=True, encoding="utf-8", timeout=45 * 60)
+                if r.returncode != 0 or not text.exists():
+                    raise RuntimeError(f"transcribe failed: {r.stderr.strip()[-300:]}")
+                log(f"Opus: transcript ready in {(time.time() - t0) / 60:.1f} min")
+            r = subprocess.run([sys.executable, str(LOCAL / "summarize_claude.py"), str(text), item["title"], str(out),
+                                settings.get("claude_model", "opus"), settings.get("prompt_file", "prompt_v3.txt")],
+                               capture_output=True, text=True, encoding="utf-8", timeout=20 * 60)
+            if r.returncode != 0 or not out.exists():
+                raise RuntimeError(f"Claude failed: {(r.stderr or r.stdout).strip()[-300:]}")
+        summary = out.read_text(encoding="utf-8").strip()
+        if len(summary.split()) < 150:  # an error message or refusal, not a summary
+            out.unlink(missing_ok=True)
+            raise RuntimeError("Claude's answer was too short to be a summary")
+        mp3.unlink(missing_ok=True)  # the transcript and summary stay for reference
+        return summary
+    except Exception as e:
+        log(f"Opus: {e}; using Gemini's summary")
+        return None
+
+
 def run() -> int:
     eps = load_state()
     done = {e["id"] for e in eps}
@@ -260,17 +358,34 @@ def run() -> int:
     if not wait_for_gpu():
         log("GPU stayed busy; will try at the next scheduled run.")
         return 1
+    settings = load_settings()
+    urls = None
     for item in items:
         published = item.get("published_at") or (item["sermon_date"] + "T12:00:00-05:00")
         voice = VOICES[len(eps) % len(VOICES)]
         name = f"{published[:10]}-{slug(item['title'])}.mp3"
-        log(f"Speaking '{item['title']}' with {VOICE_NAMES[voice]}")
+        summary, by = item["summary_html"], "Gemini"
+        why_not = opus_unavailable(settings)
+        if why_not:
+            log(f"Opus not used for '{item['title']}': {why_not}")
+        else:
+            try:
+                urls = urls if urls is not None else audio_urls()
+            except Exception as e:
+                urls = {}
+                log(f"Could not read the podcast feed for audio links: {e}")
+            opus = opus_summary(item, settings, urls)
+            if opus:
+                summary, by = opus, "Opus"
+        if by == "Opus":  # its own file name (and feed guid), so apps treat it as a new episode
+            name = name[:-4] + "-opus.mp3"
+        log(f"Speaking '{item['title']}' ({by} summary) with {VOICE_NAMES[voice]}")
         t0 = time.time()
-        blocks = spoken_blocks(item["summary_html"], item["title"], date_words(published))
+        blocks = spoken_blocks(summary, item["title"], date_words(published))
         seconds = speak(blocks, voice, OUT_DIR / "audio" / name)
         eps.append({"id": item["episode_id"], "title": item["title"], "published_at": published,
-                    "link": item.get("link", ""), "voice": voice, "file": name, "seconds": round(seconds),
-                    "bytes": (OUT_DIR / "audio" / name).stat().st_size})
+                    "link": item.get("link", ""), "voice": voice, "by": by, "file": name,
+                    "seconds": round(seconds), "bytes": (OUT_DIR / "audio" / name).stat().st_size})
         save_state(eps)
         write_feed(eps)
         log(f"Saved {name}: {seconds / 60:.1f} min of audio in {time.time() - t0:.0f} s")
